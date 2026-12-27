@@ -30,7 +30,7 @@ from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
 from lmdeploy.pytorch.kv_connector.mooncake.store.scheduler import MooncakeStoreScheduler
 from lmdeploy.pytorch.kv_connector.mooncake.store.worker import MooncakeStoreWorker
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, plan_long_context_chunk
-from lmdeploy.pytorch.messages import HistoryMultiModals, MessageStatus, SequenceMeta, UpdateTokenMode
+from lmdeploy.pytorch.messages import HistoryMultiModals, MessageStatus, SamplingParam, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.paging.scheduler import Scheduler
@@ -538,6 +538,49 @@ def test_mtp_store_load_publication_deduplicates_only_matching_successor(success
     paging.block_trie.match(probe)
     assert probe.num_history_ids == 12
     assert probe.logical_blocks[2] == request.logical_blocks[2]
+    paging.shutdown()
+
+
+@pytest.mark.parametrize('local_prefix_cache', [False, True])
+@pytest.mark.parametrize('output', [None, 'ppl', 'logits'])
+def test_full_prompt_outputs_do_not_reuse_cached_prefix(local_prefix_cache, output):
+    """get_ppl and all-token logits score every prompt position; a reused
+    prefix would never be recomputed, so neither a local nor a Store hit may
+    shorten their prefill."""
+    cache = replace(_cache_config('kv_both'), enable_prefix_caching=local_prefix_cache, num_gpu_blocks=16)
+    consumer = MooncakeStoreScheduler(cache)
+    consumer.client.lookup = Mock(return_value=12)
+    paging = Scheduler(SchedulerConfig(max_batches=1, max_session_len=64), cache,
+                       seq_meta=SequenceMeta(4, strategy=ARSequenceStrategy()), kv_connector=consumer)
+    if local_prefix_cache:
+        cached = paging.add_session(0).add_sequence(range(13))
+        paging.block_manager.allocate(cached)
+        paging.block_trie.allocate(cached)
+        # The trie keeps the full blocks after their producer ends.
+        paging.end_session(0)
+    sampling_param = {
+        None: SamplingParam(max_new_tokens=1),
+        'ppl': SamplingParam(max_new_tokens=1, out_ce_loss=True),
+        'logits': SamplingParam(max_new_tokens=0, out_logits=True),
+    }[output]
+    request = paging.add_session(1).add_sequence(range(13), sampling_param=sampling_param)
+
+    output_batch = paging.schedule(is_prefill=True)
+    if output is None:
+        # Control: an ordinary request reuses the 12 cached tokens.
+        if local_prefix_cache:
+            assert output_batch.running == [request]
+        else:
+            assert output_batch.running == []
+            consumer.build_connector_meta(output_batch)
+            paging.update_connector_output(KVConnectorOutput(finished_receiving={request.seq_id}))
+            assert paging.schedule(is_prefill=True).running == [request]
+        assert request.num_history_ids == 12
+    else:
+        assert output_batch.running == [request]
+        assert request.num_history_ids == request.cached_tokens == 0
+        assert request.num_token_ids == 13
+        consumer.client.lookup.assert_not_called()
     paging.shutdown()
 
 
