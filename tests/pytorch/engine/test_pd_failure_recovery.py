@@ -106,6 +106,67 @@ def test_receive_cannot_reuse_prefetched_decode_tail(store_first):
     assert pages.get_num_free_gpu_blocks() == free + 3
 
 
+@pytest.mark.parametrize('retire', ['complete', 'drain', 'wait_for_capacity'])
+def test_receive_cannot_reuse_pending_decode_state_slot(retire):
+    import torch
+
+    # Every legacy-layout decode forward updates its recurrent state slot in
+    # place, like the KV tail it writes.
+    def scheduler(role, num_state_caches):
+        return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32),
+                         CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+                                     num_state_caches=num_state_caches, states_shapes=[((2, ), torch.float32)],
+                                     role=role),
+                         SequenceMeta(4, strategy=ARSequenceStrategy()))
+
+    prefill = scheduler(EngineRole.Prefill, 4)
+    decode = scheduler(EngineRole.Decode, 2 if retire == 'wait_for_capacity' else 4)
+    source = prefill.add_session(1).add_sequence(np.arange(8), preserve_cache=True)
+    source.pd_prompt_tokens = np.arange(8)
+    prefill.block_manager.allocate(source)
+    prefill.state_manager.allocate(source)
+    source.sampling_param.random_seed = 42
+    source.update_token_ids(np.array([8]), mode=UpdateTokenMode.PREFILL)
+    handoff = prefill.pd_coordinator.publish(source, 'schema', [])
+    handoff = type(handoff).model_validate_json(handoff.model_dump_json())
+    assert handoff.legacy_state_id is not None
+
+    states = decode.state_manager
+    lifecycle = decode.sequence_lifecycle
+    old = decode.add_session(3).add_sequence(np.arange(6))
+    decode.block_manager.allocate(old)
+    states.allocate(old)
+    old.activate()
+    decode.activate_seqs([old])
+    slot = old.logical_state
+    forward = lifecycle.submit_pd_forward([old])
+    old.finish()
+    decode.end_session(old.session_id)
+    assert old.logical_state == -1
+
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill',
+                                 remote_session_id=1, handoff=handoff)
+    incoming = decode.add_session(4).add_sequence(np.arange(8), migration_request=migration)
+    decode.pd_coordinator.enqueue_receive(incoming)
+    receive = decode.pd_coordinator.receives[incoming.seq_id]
+    receive.lease_deadline = monotonic() + 300
+    if retire == 'wait_for_capacity':
+        # The only runtime slot becomes available after its last writer finishes.
+        assert decode.schedule_migration() == []
+        assert lifecycle.complete_pd_forward(forward)
+        assert decode.schedule_migration() == [incoming]
+        assert receive.request.legacy_state_id == slot
+        return
+    assert decode.schedule_migration() == [incoming]
+    assert receive.request.legacy_state_id not in (None, slot)
+    free = states.get_num_free()
+    if retire == 'drain':
+        lifecycle.drain_pd_forwards()
+    else:
+        assert lifecycle.complete_pd_forward(forward)
+    assert states.get_num_free() == free + 1
+
+
 @pytest.mark.parametrize('retire', ['complete', 'drain', 'end_session', 'already_complete', 'wait_for_capacity'])
 def test_prefix_dedup_keeps_pending_decode_pages_out_of_pd_receives(retire):
     # Four pages are held during deduplication. Admission needs three more

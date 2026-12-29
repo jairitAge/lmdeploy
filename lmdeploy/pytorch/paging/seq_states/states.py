@@ -5,6 +5,8 @@ import numpy as np
 
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SequenceManager
 
+from ..compact_state import SSMStateManager
+
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
     from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
@@ -35,6 +37,8 @@ class SequenceLifecycle:
         self._pd_submitted = 0
         self._pd_completed = 0
         self._pd_deferred: dict[int, list[np.ndarray]] = {}
+        # Legacy state slots retained for the same forwards as their blocks.
+        self._pd_deferred_states: dict[int, list[int]] = {}
 
     def submit_pd_forward(self, seqs: list[SchedulerSequence]) -> int:
         """Record table users before dispatch can yield to session cleanup."""
@@ -68,7 +72,10 @@ class SequenceLifecycle:
         batch = self._pd_deferred.pop(forward_id, ())
         for blocks in batch:
             self._block_manager.release_logical_blocks(blocks)
-        return bool(batch)
+        states = self._pd_deferred_states.pop(forward_id, ())
+        for state_id in states:
+            self._state_manager.free_state(state_id)
+        return bool(batch) or bool(states)
 
     def drain_pd_forwards(self) -> None:
         """Retire discarded or failed dispatches only after worker drain."""
@@ -76,6 +83,10 @@ class SequenceLifecycle:
             for blocks in batch:
                 self._block_manager.release_logical_blocks(blocks)
         self._pd_deferred.clear()
+        for states in self._pd_deferred_states.values():
+            for state_id in states:
+                self._state_manager.free_state(state_id)
+        self._pd_deferred_states.clear()
         self._pd_completed = self._pd_submitted
 
     def new_sequence_id(self) -> int:
@@ -138,9 +149,16 @@ class SequenceLifecycle:
                 seq.logical_blocks.reset()
             else:
                 self._block_manager.free(seq)
-        seq.pd_forward_id = 0
         if seq.logical_state >= 0:
+            if not self.can_release_blocks(seq) and not isinstance(self._state_manager, SSMStateManager):
+                # The submitted forward also updates the legacy state slot in
+                # place. Keep the slot out of a new PD receive until it ends;
+                # it stays counted against the runtime cap until then.
+                # Compact banks already hold their units until accesses drain.
+                self._state_manager.retain_state(seq.logical_state)
+                self._pd_deferred_states.setdefault(seq.pd_forward_id, []).append(int(seq.logical_state))
             self._state_manager.free(seq)
+        seq.pd_forward_id = 0
         seq.set_step(0)
 
     def disable_connector(self) -> None:

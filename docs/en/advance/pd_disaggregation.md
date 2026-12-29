@@ -26,7 +26,10 @@ When Decode replaces a private KV block with a shared prefix block, new
 forwards can use the shared block immediately. Decode retains the old block
 until all tensor-parallel ranks finish the last forward that used it or the
 workers drain. This prevents a new transfer from reusing the block while a
-previous forward can still write to it, even after the session ends.
+previous forward can still write to it, even after the session ends. With the
+legacy (non-compact) state cache, the recurrent state slot of an ended or
+preempted request is retained the same way, because that forward also updates
+it in place.
 
 Mooncake TE registers each worker's GPU cache pools once, validates that both
 peers expose a compatible execution schema, and then transfers only the selected
